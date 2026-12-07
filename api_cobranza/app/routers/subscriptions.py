@@ -38,6 +38,37 @@ from app.routers.webhooks import (
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
 
+
+def _phase_price_id(item: dict) -> str | None:
+    price = item.get("price") or item.get("plan")
+    if hasattr(price, "get"):
+        return price.get("id")
+    return price
+
+
+def _schedule_has_pending_price_change(
+    schedule: dict,
+    current_price_id: str | None,
+) -> bool:
+    """Indica si el schedule todavía tiene una fase futura con otro precio."""
+    current_phase = schedule.get("current_phase") or {}
+    current_start = current_phase.get("start_date")
+
+    for phase in schedule.get("phases") or []:
+        start = phase.get("start_date")
+        if current_start is not None and (
+            start is None or start <= current_start
+        ):
+            continue
+
+        for item in phase.get("items") or []:
+            price_id = _phase_price_id(item)
+            if price_id and price_id != current_price_id:
+                return True
+
+    return False
+
+
 @router.post("/checkout")
 def start_subscription(
     plan_code: str,
@@ -899,6 +930,91 @@ def change_plan(
         # CASO 2: DOWNGRADE
         # =========================
         else:
+
+            # Stripe no permite crear un schedule si la suscripción ya tiene
+            # otro attached. Si el schedule anterior ya aplicó su última fase,
+            # se libera aquí como red de seguridad para los eventos de webhook
+            # perdidos o cuyo release falló.
+            current_price_id = (
+                (stripe_sub["items"]["data"][0].get("price") or {}).get("id")
+                or current_plan.stripe_price_id
+            )
+            live_schedule_id = stripe_sub.get("schedule")
+            local_schedule_id = subscription.stripe_schedule_id
+            schedule_id = live_schedule_id or local_schedule_id
+
+            if live_schedule_id:
+                try:
+                    live_schedule = stripe.SubscriptionSchedule.retrieve(
+                        live_schedule_id
+                    )
+                except stripe.error.StripeError as exc:
+                    raise HTTPException(
+                        status_code=502,
+                        detail={
+                            "message": "Error consultando el schedule en Stripe.",
+                            "stripe_error": str(exc),
+                        },
+                    )
+
+                schedule_status = live_schedule.get("status")
+                if schedule_status not in ("released", "completed", "canceled"):
+                    if _schedule_has_pending_price_change(
+                        live_schedule, current_price_id
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "PLAN_CHANGE_ALREADY_SCHEDULED",
+                                "message": (
+                                    "La suscripción ya tiene un cambio de plan "
+                                    "programado en Stripe."
+                                ),
+                                "schedule_id": live_schedule_id,
+                                "schedule_status": schedule_status,
+                            },
+                        )
+
+                    released, schedule_status, release_error = (
+                        release_stripe_schedule_if_possible(
+                            stripe_schedule_id=live_schedule_id,
+                        )
+                    )
+                    if release_error:
+                        raise HTTPException(
+                            status_code=502,
+                            detail={
+                                "message": "Error liberando el schedule en Stripe.",
+                                "stripe_error": release_error,
+                            },
+                        )
+                    if not released and schedule_status not in (
+                        "released",
+                        "completed",
+                        "canceled",
+                    ):
+                        raise HTTPException(
+                            status_code=409,
+                            detail={
+                                "code": "SCHEDULE_NOT_RELEASED",
+                                "message": (
+                                    "No se pudo liberar el schedule anterior "
+                                    f"(estado: {schedule_status})."
+                                ),
+                                "schedule_id": live_schedule_id,
+                                "schedule_status": schedule_status,
+                            },
+                        )
+
+                subscription.stripe_schedule_id = None
+                db.add(subscription)
+                db.commit()
+            elif schedule_id:
+                # Stripe ya no reporta un schedule attached: la copia local
+                # quedó obsoleta.
+                subscription.stripe_schedule_id = None
+                db.add(subscription)
+                db.commit()
 
             # Crear schedule desde suscripción actual
             schedule = stripe.SubscriptionSchedule.create(

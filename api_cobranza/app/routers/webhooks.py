@@ -2352,6 +2352,14 @@ def handle_subscription_updated(data: dict, event: dict | None = None):
 
     stripe_event_id = event.get("id") if isinstance(event, dict) else None
     event_created = event.get("created") if isinstance(event, dict) else None
+    previous_attributes = {}
+    if isinstance(event, dict):
+        previous_attributes = (
+            (event.get("data") or {}).get("previous_attributes") or {}
+        )
+    previous_plan_change = bool(
+        previous_attributes.get("items") or previous_attributes.get("plan")
+    )
 
     print("\n========== STRIPE SUBSCRIPTION UPDATED ==========")
 
@@ -2376,6 +2384,21 @@ def handle_subscription_updated(data: dict, event: dict | None = None):
         current_price_id = None
     print("current_price_id:", current_price_id)
 
+    stripe_period_start = None
+    stripe_period_end = None
+    try:
+        item = items[0]
+        if item.get("current_period_start"):
+            stripe_period_start = datetime.fromtimestamp(
+                item["current_period_start"], timezone.utc
+            ).date()
+        if item.get("current_period_end"):
+            stripe_period_end = datetime.fromtimestamp(
+                item["current_period_end"], timezone.utc
+            ).date()
+    except Exception:
+        pass
+
     with Session(engine) as db:
         subscription = None
         if stripe_sub_id:
@@ -2395,6 +2418,11 @@ def handle_subscription_updated(data: dict, event: dict | None = None):
             return
 
         previous_plan_id = subscription.plan_id
+        local_schedule_id = subscription.stripe_schedule_id
+        event_schedule_id = data.get("schedule")
+        # Stripe es la fuente de verdad del schedule actualmente asociado. La
+        # copia local solo se usa como respaldo si el evento no trae el campo.
+        schedule_id = event_schedule_id or local_schedule_id
 
         new_plan = None
         if current_price_id:
@@ -2408,48 +2436,80 @@ def handle_subscription_updated(data: dict, event: dict | None = None):
             else:
                 print(f"Stripe reporta plan_id={new_plan.id}")
 
-                if not subscription.stripe_schedule_id:
+                if not schedule_id:
                     if subscription.plan_id != new_plan.id:
                         print(f"Plan cambiado (inmediato): {subscription.plan_id} → {new_plan.id}")
                         subscription.plan_id = new_plan.id
                 else:
                     print("Schedule activo, verificando si ya se aplicó...")
-                    if subscription.plan_id != new_plan.id:
+                    # `previous_attributes.items/plan` indica que este evento
+                    # aplicó un cambio de precio. Se usa también cuando el plan
+                    # local ya quedó sincronizado por un intento previo: así el
+                    # release se reintenta y no se queda a medias.
+                    should_release = (
+                        subscription.plan_id != new_plan.id
+                        or previous_plan_change
+                    )
+                    if should_release:
                         print(f"Plan aplicado al final del ciclo: {subscription.plan_id} → {new_plan.id}")
-                        if subscription.stripe_schedule_id:
-                            try:
-                                released, schedule_status, release_error = (
-                                    release_stripe_schedule_if_possible(
-                                        stripe_schedule_id=subscription.stripe_schedule_id,
-                                    )
+                        release_ok = False
+                        schedule_status = None
+                        try:
+                            released, schedule_status, release_error = (
+                                release_stripe_schedule_if_possible(
+                                    stripe_schedule_id=schedule_id,
                                 )
-                                if released:
-                                    print(
-                                        f"Schedule {subscription.stripe_schedule_id} "
-                                        "liberado en Stripe"
-                                    )
-                                elif release_error:
-                                    logger.warning(
-                                        "No se pudo liberar el schedule %s de la "
-                                        "suscripción %s: %s",
-                                        subscription.stripe_schedule_id,
-                                        subscription.id,
-                                        release_error,
-                                    )
-                                else:
-                                    logger.warning(
-                                        "Schedule %s de la suscripción %s en estado %s "
-                                        "al aplicar el downgrade",
-                                        subscription.stripe_schedule_id,
-                                        subscription.id,
-                                        schedule_status,
-                                    )
-                            except Exception:
-                                pass
+                            )
+                            release_ok = released or schedule_status in (
+                                "released",
+                                "canceled",
+                                "completed",
+                            )
+                            if released:
+                                print(f"Schedule {schedule_id} liberado en Stripe")
+                            elif release_error:
+                                logger.warning(
+                                    "No se pudo liberar el schedule %s de la "
+                                    "suscripción %s (evento %s): %s",
+                                    schedule_id,
+                                    subscription.id,
+                                    stripe_event_id,
+                                    release_error,
+                                )
+                            else:
+                                logger.warning(
+                                    "Schedule %s de la suscripción %s en estado %s "
+                                    "al aplicar el downgrade (evento %s)",
+                                    schedule_id,
+                                    subscription.id,
+                                    schedule_status,
+                                    stripe_event_id,
+                                )
+                        except Exception as exc:
+                            logger.warning(
+                                "Excepción liberando schedule %s de la suscripción "
+                                "%s (evento %s): %s",
+                                schedule_id,
+                                subscription.id,
+                                stripe_event_id,
+                                exc,
+                            )
                         subscription.plan_id = new_plan.id
-                        subscription.stripe_schedule_id = None
+                        if release_ok:
+                            subscription.stripe_schedule_id = None
+                        else:
+                            subscription.stripe_schedule_id = schedule_id
                     else:
                         print("Cambio aún NO aplicado, se mantiene plan actual en DB")
+
+        if (
+            subscription.plan_id != previous_plan_id
+            and stripe_period_start
+            and stripe_period_end
+        ):
+            # El periodo aplicado viene de Stripe, no de la copia local antigua.
+            subscription.start_date = stripe_period_start
+            subscription.end_date = stripe_period_end
 
         subscription.status = stripe_status
         subscription.cancel_at_period_end = bool(cancel_at_period_end)
