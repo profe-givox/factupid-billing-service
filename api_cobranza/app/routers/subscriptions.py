@@ -31,12 +31,55 @@ from app.services.stripe_service import (
     reactivate_stripe_subscription,
     release_stripe_schedule_if_possible,
 )
+from app.services.main_app_overage import check_main_app_upgrade_overage_block
 from app.routers.webhooks import (
     _resolve_billing_code_for_subscription,
     notify_subscription_event,
 )
 
 router = APIRouter(prefix="/subscriptions", tags=["subscriptions"])
+
+
+def _assert_upgrade_not_blocked_by_overage(user_id: int, is_upgrade: bool):
+    """Bloquea upgrades cuando el periodo CFDI actual tiene excedentes pendientes."""
+    if not is_upgrade:
+        return
+    blocked, payload, error = check_main_app_upgrade_overage_block(user_id)
+    if error:
+        logger.warning(
+            "overage-block-check falló user_id=%s: %s", user_id, error,
+        )
+        raise HTTPException(
+            status_code=502,
+            detail={
+                "code": "CFDI_OVERAGE_CHECK_FAILED",
+                "message": "No se pudo validar si tienes excedentes pendientes. Intenta nuevamente.",
+            },
+        )
+    if blocked:
+        detail = {
+            "code": "CFDI_UPGRADE_BLOCKED_BY_OVERAGE",
+            "message": (
+                "No puedes cambiar a un plan superior mientras tengas "
+                "excedentes pendientes en el periodo actual."
+            ),
+        }
+        if isinstance(payload, dict):
+            for key in (
+                "overage_quantity",
+                "pending_billing_quantity",
+                "reported_quantity",
+                "billed_quantity",
+                "overage_amount",
+                "unit_price",
+                "period_start",
+                "period_end",
+                "status",
+            ):
+                value = payload.get(key)
+                if value is not None:
+                    detail[key] = value
+        raise HTTPException(status_code=409, detail=detail)
 
 
 def _phase_price_id(item: dict) -> str | None:
@@ -861,7 +904,10 @@ def change_plan(
         # =========================
         # CASO 1: UPGRADE
         # =========================
-        if new_plan.price > current_plan.price:
+        is_upgrade = new_plan.price > current_plan.price
+        _assert_upgrade_not_blocked_by_overage(user_id=user_id, is_upgrade=is_upgrade)
+
+        if is_upgrade:
 
             try:
                 updated = stripe.Subscription.modify(
@@ -1264,6 +1310,7 @@ def preview_plan_change(
         # -------------------------
         # UPGRADE
         # -------------------------
+        _assert_upgrade_not_blocked_by_overage(user_id=user_id, is_upgrade=True)
 
         item_id = stripe_sub["items"]["data"][0]["id"]
 

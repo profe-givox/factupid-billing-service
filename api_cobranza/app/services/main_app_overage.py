@@ -183,3 +183,48 @@ def enqueue_overage_reporting_task(
     )
     thread.start()
     return True
+
+
+def check_main_app_upgrade_overage_block(user_id: int):
+    """
+    Consulta a Django si el periodo CFDI vigente tiene excedentes pendientes
+    que bloquean un upgrade.
+
+    Retorna:
+      (blocked: bool|None, payload: dict|None, error: str|None)
+
+    blocked=None significa que no se pudo determinar (error de comunicación).
+    """
+    base_url = settings.MAIN_APP_BASE
+    if not base_url:
+        return None, None, "MAIN_APP_BASE no configurado"
+
+    base_url = base_url.rstrip("/")
+    url = f"{base_url}/subscription/overage-block-check/"
+
+    headers = {"Content-Type": "application/json"}
+    if settings.COBRANZA_WEBHOOK_SECRET:
+        headers["X-Webhook-Token"] = settings.COBRANZA_WEBHOOK_SECRET
+    else:
+        return None, None, "COBRANZA_WEBHOOK_SECRET no configurado"
+
+    try:
+        with httpx.Client(timeout=20) as client:
+            response = client.post(url, json={"user_id": user_id}, headers=headers)
+    except httpx.TimeoutException:
+        return None, None, "timeout consultando excedentes en Django"
+    except httpx.ConnectError:
+        return None, None, "error de conexión consultando excedentes en Django"
+    except Exception as exc:
+        return None, None, f"error inesperado consultando excedentes: {exc}"
+
+    if response.status_code >= 400:
+        body = response.text[:500]
+        return None, None, f"Django respondió {response.status_code}: {body}"
+
+    try:
+        data = response.json()
+    except Exception:
+        return None, None, "respuesta inválida de Django"
+
+    return bool(data.get("blocked")), data, None
